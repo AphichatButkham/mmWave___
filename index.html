@@ -69,14 +69,53 @@
           <span class="gauge-status" id="presenceBadge">ว่าง</span>
         </div>
         <div class="radar-wrap">
-          <svg id="radarSvg" viewBox="0 0 320 190" aria-label="Radar"></svg>
-          <div class="radar-readout"><strong id="distValue">--</strong><span>เมตร</span></div>
+          <svg id="radarSvg" viewBox="0 0 320 208" aria-label="Radar"></svg>
+          <div class="radar-readout"><div><strong id="distValue">--</strong><span>เมตร (Y)</span></div><div class="xz"><span>X <b id="xVal">--</b> ม.</span><span>Z <b id="zVal">--</b> ม.</span></div></div>
+        </div>
+        <div class="disp-row">
+          <div><small>การกระจัด (จากจุดเริ่ม)</small><b id="dispVal">--</b><em id="dispXY">ΔX -- · ΔY --</em></div>
+          <div><small>ระยะทางสะสม</small><b id="pathVal">--</b></div>
+          <div><small>ความเร็ว</small><b id="spdVal">--</b></div>
+          <div><small>ทิศทาง</small><b id="dirVal">--</b></div>
         </div>
         <div class="chip-row">
           <div class="signal-chip" id="chipOt2"><i class="fa-solid fa-plug"></i> OT2 <b id="ot2Val">--</b></div>
           <div class="signal-chip" id="chipUart"><i class="fa-solid fa-microchip"></i> UART <b id="uartVal">--</b></div>
           <div class="signal-chip"><i class="fa-solid fa-arrows-left-right"></i> โหมด <b>OT2 หรือ UART</b></div>
         </div>
+      </article>
+
+      <article class="card zone-card" id="zoneCard">
+        <div class="card-header">
+          <div>
+            <span class="section-tag"><i class="fa-solid fa-crosshairs"></i> DETECTION ZONE</span>
+            <h3>กำหนดโซนตรวจจับ</h3>
+            <p>นับว่า "พบคน" เฉพาะเมื่ออยู่ในช่วงระยะนี้</p>
+          </div>
+          <span class="gauge-status" id="zoneState">ตรงกับบอร์ด</span>
+        </div>
+        <div class="zone-values">
+          <label class="zv"><small>ใกล้สุด</small><div><input type="number" id="zMinNum" min="0.01" max="7.9" step="0.05" onchange="zoneNum('min')" aria-label="ระยะใกล้สุด (เมตร)"><span>ม.</span></div></label>
+          <div class="zv-dash"></div>
+          <label class="zv"><small>ไกลสุด</small><div><input type="number" id="zMaxNum" min="0.1" max="8" step="0.05" onchange="zoneNum('max')" aria-label="ระยะไกลสุด (เมตร)"><span>ม.</span></div></label>
+        </div>
+        <div class="dual">
+          <div class="dual-track"><div class="dual-fill" id="dualFill"></div></div><span class="dual-tip" id="tipMin"></span><span class="dual-tip" id="tipMax"></span>
+          <input type="range" id="zMin" min="1" max="800" step="1" value="1" oninput="zoneInput('min')" aria-label="ระยะใกล้สุด">
+          <input type="range" id="zMax" min="1" max="800" step="1" value="800" oninput="zoneInput('max')" aria-label="ระยะไกลสุด">
+        </div>
+        <div class="dual-scale"><span style="left:0">0</span><span style="left:25%">2</span><span style="left:50%">4</span><span style="left:75%">6</span><span style="left:100%">8 ม.</span></div>
+        <div class="preset-row">
+          <button class="preset" data-min="1" data-max="100" onclick="applyPreset(this)">ใกล้ตัว 0–1 ม.</button>
+          <button class="preset" data-min="30" data-max="300" onclick="applyPreset(this)">ในห้อง 0.3–3 ม.</button>
+          <button class="preset" data-min="30" data-max="500" onclick="applyPreset(this)">ห้องใหญ่ 0.3–5 ม.</button>
+          <button class="preset" data-min="1" data-max="800" onclick="applyPreset(this)">เต็มระยะ 0–8 ม.</button>
+        </div>
+        <div class="zone-actions">
+          <button id="btnSend" class="btn btn-primary" onclick="sendZone()"><i class="fa-solid fa-paper-plane"></i> ส่งค่าไปยังบอร์ด</button>
+          <button class="btn btn-ghost" onclick="revertZone()" title="ย้อนกลับเป็นค่าที่บอร์ดใช้อยู่"><i class="fa-solid fa-rotate-left"></i> ย้อนกลับ</button>
+        </div>
+        <div class="zone-note" id="zoneNote"></div>
       </article>
 
       <article class="card summary-card">
@@ -130,11 +169,11 @@
           <div>
             <span class="section-tag"><i class="fa-solid fa-sliders"></i> DEVICE SETTINGS</span>
             <h3>ค่าที่ตั้งไว้ในบอร์ด</h3>
-            <p>กำหนดในโค้ด ESP32-C3</p>
+            <p>ค่าที่บอร์ด ESP32-C3 ใช้อยู่</p>
           </div>
         </div>
         <div class="spec-grid">
-          <div class="spec"><small>ระยะตรวจจับ</small><strong>0.01–8.00 ม.</strong></div>
+          <div class="spec"><small>โซนตรวจจับ</small><strong id="specZone">0.01–8.00 ม.</strong></div>
           <div class="spec"><small>ยืนยันก่อนแจ้ง</small><strong>0.5 วินาที</strong></div>
           <div class="spec"><small>ค้างสถานะ</small><strong>1 วินาที</strong></div>
           <div class="spec"><small>Baud rate</small><strong>115200</strong></div>

@@ -5,6 +5,7 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include <Preferences.h>
 
 // ================= ตั้งค่า =================
 #define SEPARATE_PINS  true
@@ -29,10 +30,60 @@ const unsigned long DISPLAY_INTERVAL_MS = 100;
 const unsigned long SERIAL_INTERVAL_MS = 1000;
 const unsigned long BLE_INTERVAL_MS = 500;   // ส่งข้อมูลขึ้นเว็บทุก 0.5 วินาที
 
+// ================= Detection Zone (ตั้งค่าจากหน้าเว็บได้) =================
+// นับว่า "พบคน" เฉพาะเมื่อระยะอยู่ระหว่าง zoneMinCm - zoneMaxCm (เซนติเมตร)
+// ค่าถูกบันทึกลงหน่วยความจำ (NVS) จึงไม่หายเมื่อปิดเครื่อง
+const int   ZONE_GAP_CM  = 10;     // ช่วงต้องกว้างอย่างน้อย 10 ซม.
+const int   ZONE_HYST_CM = 10;     // กันสถานะกระตุกตรงขอบโซน
+const float EMA_ALPHA    = 0.3f;   // ตัวกรองความนิ่งของระยะ (0.1 - 0.5)
+
+volatile int  zoneMinCm = MIN_RANGE_CM;
+volatile int  zoneMaxCm = MAX_RANGE_CM;
+volatile bool zoneSavePending = false;
+float filteredDist = 0;
+Preferences prefs;
+BLECharacteristic* pCharConfig = NULL;
+
+void setZone(int a, int b) {
+  if (a < MIN_RANGE_CM) a = MIN_RANGE_CM;
+  if (a > MAX_RANGE_CM - ZONE_GAP_CM) a = MAX_RANGE_CM - ZONE_GAP_CM;
+  if (b > MAX_RANGE_CM) b = MAX_RANGE_CM;
+  if (b < a + ZONE_GAP_CM) b = a + ZONE_GAP_CM;
+  zoneMinCm = a;
+  zoneMaxCm = b;
+  zoneSavePending = true;
+}
+
+void publishZoneBle() {
+  if (!pCharConfig) return;
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%d,%d", (int)zoneMinCm, (int)zoneMaxCm);
+  pCharConfig->setValue(buf);
+}
+
+void printZone() {
+  Serial.printf("CFG,%d,%d\n", (int)zoneMinCm, (int)zoneMaxCm);
+}
+
+void loadZone() {
+  prefs.begin("radar", false);
+  setZone(prefs.getInt("zmin", MIN_RANGE_CM), prefs.getInt("zmax", MAX_RANGE_CM));
+  zoneSavePending = false;
+}
+
+void saveZoneIfNeeded() {
+  if (!zoneSavePending) return;
+  zoneSavePending = false;
+  prefs.putInt("zmin", zoneMinCm);
+  prefs.putInt("zmax", zoneMaxCm);
+  printZone();   // ตอบกลับให้หน้าเว็บรู้ว่าบอร์ดรับค่าแล้ว
+}
+
 // ================= BLE =================
 #define BLE_NAME        "ESP32_RADAR"
 #define SERVICE_UUID    "d4a20000-1000-4bbb-9000-00a1b2c3d4e5"
 #define CHAR_TELEMETRY  "d4a20001-1000-4bbb-9000-00a1b2c3d4e5"
+#define CHAR_CONFIG     "d4a20002-1000-4bbb-9000-00a1b2c3d4e5"   // อ่าน/เขียนโซน "min,max" (ซม.)
 
 BLEServer* pServer = NULL;
 BLECharacteristic* pCharTelemetry = NULL;
@@ -47,6 +98,17 @@ class MyServerCallbacks : public BLEServerCallbacks {
     deviceConnected = false;
     Serial.println("BLE: Disconnected");
     s->startAdvertising();
+  }
+};
+
+class ConfigCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* ch) {
+    auto v = ch->getValue();
+    int a, b;
+    if (sscanf(v.c_str(), "%d,%d", &a, &b) == 2) {
+      setZone(a, b);
+      publishZoneBle();
+    }
   }
 };
 
@@ -79,7 +141,7 @@ unsigned long lastByteMs = 0;
 // ================= State =================
 bool personDetected = false;
 bool lastPersonState = false;
-bool tooFarFlag = false;
+bool outZoneFlag = false;
 bool lastOt2 = false;   // เก็บค่า OT2 ล่าสุดไว้ส่งขึ้น BLE
 
 bool candidateTiming = false;
@@ -121,8 +183,17 @@ void handleLine(const char* s) {
       long v = strtol(p, NULL, 10);
 
       if (v > 0 && v <= 30000) {
-        distanceCm = (int)v;
-        lastRangeMs = millis();
+        unsigned long now = millis();
+
+        // เริ่มกรองใหม่ถ้าข้อมูลขาดหายไปนาน
+        if (lastRangeMs == 0 || now - lastRangeMs > RANGE_TIMEOUT_MS) {
+          filteredDist = (float)v;
+        } else {
+          filteredDist = EMA_ALPHA * v + (1.0f - EMA_ALPHA) * filteredDist;
+        }
+
+        distanceCm = (int)(filteredDist + 0.5f);
+        lastRangeMs = now;
       }
     }
   }
@@ -176,31 +247,55 @@ bool inRange() {
 }
 
 // ================= Detection =================
+bool fullRange() {
+  return zoneMinCm <= MIN_RANGE_CM && zoneMaxCm >= MAX_RANGE_CM;
+}
+
+// อยู่ในโซนหรือไม่ (มี hysteresis ที่ขอบ กันสถานะสลับรัว)
+bool inZone() {
+  static bool st = false;
+
+  if (!rangeFresh()) {
+    st = false;
+    return false;
+  }
+
+  int lo = st ? zoneMinCm - ZONE_HYST_CM : zoneMinCm;
+  int hi = st ? zoneMaxCm + ZONE_HYST_CM : zoneMaxCm;
+
+  st = (distanceCm >= lo && distanceCm <= hi);
+  return st;
+}
+
 void updateDetection(bool ot2) {
 
-  bool uartAllowed = uartOn;
+  bool zone = inZone();
+  bool uartZone;
 
-  // กรองระยะเฉพาะสัญญาณ UART
-  if (uartAllowed && rangeFresh()) {
-    if (!inRange()) {
-      uartAllowed = false;
-    }
+  if (!uartOn) {
+    uartZone = false;
+  } else if (!rangeFresh()) {
+    uartZone = fullRange();   // ไม่มีข้อมูลระยะ -> ใช้ได้เฉพาะตอนไม่จำกัดโซน
+  } else {
+    uartZone = zone;
   }
+
+  // OT2 ไม่มีข้อมูลระยะ จึงใช้ได้เฉพาะตอนโซนเป็นเต็มระยะ
+  // (ไม่งั้นคนนอกโซนจะทำให้ติดได้ผ่านขา OT2)
+  bool ot2Allowed = fullRange();
 
   bool present = false;
 
   if (DETECT_MODE == 0) {
-    present = ot2;
-  }
-  else if (DETECT_MODE == 1) {
-    present = uartAllowed;
-  }
-  else {
-    present = ot2 || uartAllowed;
+    present = ot2;                              // โหมดนี้ไม่รองรับการกรองโซน
+  } else if (DETECT_MODE == 1) {
+    present = uartZone;
+  } else {
+    present = uartZone || (ot2 && ot2Allowed);
   }
 
-  tooFarFlag = rangeFresh() &&
-               distanceCm > MAX_RANGE_CM;
+  // เจอสัญญาณแต่อยู่นอกโซน
+  outZoneFlag = uartOn && rangeFresh() && !zone;
 
   unsigned long now = millis();
 
@@ -384,7 +479,7 @@ void sendTelemetry(bool ot2) {
            distanceValid() ? distanceCm / 100.0 : -1.0,
            ot2 ? 1 : 0,
            uartOn ? 1 : 0,
-           tooFarFlag ? 1 : 0);
+           outZoneFlag ? 1 : 0);
 
   pCharTelemetry->setValue(buf);
   pCharTelemetry->notify();
@@ -420,8 +515,8 @@ void updateSerial(bool ot2) {
       Serial.print(distanceCm / 100.0, 2);
       Serial.print(" ม.");
 
-      if (tooFarFlag) {
-        Serial.print(" (ไกลเกิน 8 เมตร)");
+      if (outZoneFlag) {
+        Serial.print(" (นอกโซน)");
       }
 
     } else {
@@ -433,7 +528,12 @@ void updateSerial(bool ot2) {
     Serial.print(ot2 ? 1 : 0);
 
     Serial.print(" | UART=");
-    Serial.println(uartOn ? "ON" : "OFF");
+    Serial.print(uartOn ? "ON" : "OFF");
+
+    Serial.print(" | ZONE=");
+    Serial.print(zoneMinCm);
+    Serial.print("-");
+    Serial.println(zoneMaxCm);
   }
 
   // แจ้งเตือนเมื่อไม่มีข้อมูล UART
@@ -456,6 +556,37 @@ void updateSerial(bool ot2) {
   }
 }
 
+// ================= Commands (USB) =================
+//   SET,min,max  -> ตั้งโซน (ซม.)   เช่น  SET,30,300
+//   GET          -> อ่านโซนปัจจุบัน
+char cmdBuf[32];
+uint8_t cmdLen = 0;
+
+void handleCommand(const char* s) {
+  int a, b;
+  if (sscanf(s, "SET,%d,%d", &a, &b) == 2) {
+    setZone(a, b);
+    publishZoneBle();
+  } else if (strncmp(s, "GET", 3) == 0) {
+    printZone();
+  }
+}
+
+void readCommands() {
+  while (Serial.available()) {
+    char ch = (char)Serial.read();
+    if (ch == '\n' || ch == '\r') {
+      if (cmdLen > 0) {
+        cmdBuf[cmdLen] = '\0';
+        handleCommand(cmdBuf);
+        cmdLen = 0;
+      }
+    } else if (cmdLen < sizeof(cmdBuf) - 1) {
+      cmdBuf[cmdLen++] = ch;
+    }
+  }
+}
+
 // ================= SETUP =================
 void setup() {
 
@@ -470,7 +601,7 @@ void setup() {
   Serial.println();
   Serial.println("==============================");
   Serial.println(" S3KM1110 HUMAN RADAR SYSTEM");
-  Serial.println(" ESP32-C3 + BLE");
+  Serial.println(" ESP32-C3 + BLE + Zone");
   Serial.println("==============================");
 
   pinMode(RADAR_OT2, INPUT_PULLDOWN);
@@ -498,6 +629,9 @@ void setup() {
 
   lastByteMs = millis();
 
+  // โหลดโซนที่บันทึกไว้
+  loadZone();
+
   // BLE
   BLEDevice::init(BLE_NAME);
   pServer = BLEDevice::createServer();
@@ -510,6 +644,14 @@ void setup() {
                      BLECharacteristic::PROPERTY_NOTIFY
                    );
   pCharTelemetry->addDescriptor(new BLE2902());
+
+  pCharConfig = pService->createCharacteristic(
+                  CHAR_CONFIG,
+                  BLECharacteristic::PROPERTY_READ |
+                  BLECharacteristic::PROPERTY_WRITE
+                );
+  pCharConfig->setCallbacks(new ConfigCallbacks());
+  publishZoneBle();
 
   pService->start();
 
@@ -527,6 +669,10 @@ void loop() {
 
   // อ่านข้อมูลเรดาร์
   readRadar();
+
+  // รับคำสั่งตั้งโซนทาง USB และบันทึกค่า
+  readCommands();
+  saveZoneIfNeeded();
 
   // อ่านขา OT2
   bool ot2 = digitalRead(RADAR_OT2) == HIGH;
